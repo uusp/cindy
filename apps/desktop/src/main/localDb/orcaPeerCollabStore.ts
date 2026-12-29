@@ -3,6 +3,10 @@ import { getDbClient } from './client/current.js';
 import type {
   OrcaPeerCollabTxArgs,
   OrcaPeerCollabTxResult,
+  OrcaReviewNoticeDeliveryState,
+  OrcaReviewNoticePairReceipts,
+  OrcaReviewNoticeRecipientRole,
+  OrcaReviewNoticeStoredReceipt,
   OrcaTeamLinkDecisionSource,
   OrcaTeamLinkRecord,
   OrcaTeamMessageChannelKind,
@@ -13,6 +17,10 @@ import type {
 export type {
   OrcaPeerCollabTxArgs,
   OrcaPeerCollabTxResult,
+  OrcaReviewNoticeDeliveryState,
+  OrcaReviewNoticePairReceipts,
+  OrcaReviewNoticeRecipientRole,
+  OrcaReviewNoticeStoredReceipt,
   OrcaTeamLinkDecisionSource,
   OrcaTeamLinkRecord,
   OrcaTeamMessageChannelKind,
@@ -164,7 +172,19 @@ export interface OrcaPeerCollabStore {
     callerRole: 'lead' | 'worker';
     channelKind?: OrcaTeamMessageChannelKind;
     limit?: number;
+    summaryMaxChars?: number;
   }): Promise<OrcaTeamMessageRecord[]>;
+  recordReviewNoticeReceipt(params: {
+    teamId: string;
+    reportMessageId: string;
+    correctionId: string;
+    recipient: OrcaReviewNoticeRecipientRole;
+    clientId: string;
+    targetSessionId: string;
+    state: Exclude<OrcaReviewNoticeDeliveryState, 'not_sent'>;
+    errorCode?: string | null;
+    now?: number;
+  }): Promise<OrcaPeerCollabTxResult>;
   getMessageById(params: {
     teamId: string;
     messageId: string;
@@ -384,9 +404,23 @@ export function createOrcaPeerCollabStore(
         callerRole: params.callerRole,
         ...(params.channelKind ? { channelKind: params.channelKind } : {}),
         ...(params.limit !== undefined ? { limit: params.limit } : {}),
+        ...(params.summaryMaxChars !== undefined ? { summaryMaxChars: params.summaryMaxChars } : {}),
       });
       return res.ok && res.messages ? res.messages : [];
     },
+    recordReviewNoticeReceipt: (params) =>
+      runTx({
+        action: 'recordReviewNoticeReceipt',
+        teamId: params.teamId,
+        reportMessageId: params.reportMessageId,
+        correctionId: params.correctionId,
+        recipient: params.recipient,
+        clientId: params.clientId,
+        targetSessionId: params.targetSessionId,
+        state: params.state,
+        ...(params.errorCode !== undefined ? { errorCode: params.errorCode } : {}),
+        now: params.now ?? Date.now(),
+      }),
     getMessageById: (params) =>
       runTx({
         action: 'getMessageById',

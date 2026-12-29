@@ -29,10 +29,34 @@ export interface OrcaTeamLinkRecord {
   updatedAt: number;
 }
 
+export type OrcaReviewNoticeRecipientRole = 'lead' | 'reporter';
+export type OrcaReviewNoticeDeliveryState =
+  | 'not_sent'
+  | 'queued'
+  | 'active'
+  | 'accepted'
+  | 'skipped_inactive'
+  | 'rejected'
+  | 'unknown';
+
+export interface OrcaReviewNoticeStoredReceipt {
+  clientId: string;
+  targetSessionId: string;
+  state: Exclude<OrcaReviewNoticeDeliveryState, 'not_sent'>;
+  errorCode?: string;
+  updatedAt: number;
+}
+
+export interface OrcaReviewNoticePairReceipts {
+  lead?: OrcaReviewNoticeStoredReceipt;
+  reporter?: OrcaReviewNoticeStoredReceipt;
+}
+
 export interface OrcaTeamMessageReferences {
   replyToMessageIds?: string[];
   correctsMessageId?: string;
   adoptedMessageIds?: string[];
+  reviewNotices?: Record<string, OrcaReviewNoticePairReceipts>;
 }
 
 export interface OrcaTeamMessageRecord {
@@ -205,6 +229,19 @@ export type OrcaPeerCollabTxArgs =
       callerRole: 'lead' | 'worker';
       channelKind?: OrcaTeamMessageChannelKind;
       limit?: number;
+      summaryMaxChars?: number;
+    }
+  | {
+      action: 'recordReviewNoticeReceipt';
+      teamId: string;
+      reportMessageId: string;
+      correctionId: string;
+      recipient: OrcaReviewNoticeRecipientRole;
+      clientId: string;
+      targetSessionId: string;
+      state: Exclude<OrcaReviewNoticeDeliveryState, 'not_sent'>;
+      errorCode?: string | null;
+      now: number;
     }
   | {
       action: 'getMessageById';
@@ -319,6 +356,63 @@ export function runOrcaPeerCollabTransaction(
     return result;
   }
 
+  const VALID_REVIEW_RECEIPT_STATES = new Set<Exclude<OrcaReviewNoticeDeliveryState, 'not_sent'>>([
+    'queued',
+    'active',
+    'accepted',
+    'skipped_inactive',
+    'rejected',
+    'unknown',
+  ]);
+
+  function isInvalidatedDeliveryStatus(status: unknown): boolean {
+    return status === 'cancelled' || status === 'merged' || status === 'voided_disconnected';
+  }
+
+  function parseStoredReviewReceipt(rawEntry: unknown): OrcaReviewNoticeStoredReceipt | undefined {
+    if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) return undefined;
+    const obj = rawEntry as Record<string, unknown>;
+    const clientId = typeof obj.clientId === 'string' ? obj.clientId.trim() : '';
+    const targetSessionId = typeof obj.targetSessionId === 'string' ? obj.targetSessionId.trim() : '';
+    const state = typeof obj.state === 'string'
+      ? (obj.state as Exclude<OrcaReviewNoticeDeliveryState, 'not_sent'>)
+      : undefined;
+    const updatedAt = typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt)
+      ? obj.updatedAt
+      : 0;
+    if (!clientId || !targetSessionId || !state || !VALID_REVIEW_RECEIPT_STATES.has(state)) {
+      return undefined;
+    }
+    const errorCode = typeof obj.errorCode === 'string' && obj.errorCode.trim().length > 0
+      ? obj.errorCode.trim()
+      : undefined;
+    return {
+      clientId,
+      targetSessionId,
+      state,
+      ...(errorCode ? { errorCode } : {}),
+      updatedAt,
+    };
+  }
+
+  function parseReviewNotices(rawMap: unknown): Record<string, OrcaReviewNoticePairReceipts> | undefined {
+    if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) return undefined;
+    const out: Record<string, OrcaReviewNoticePairReceipts> = {};
+    for (const [corrId, rawPair] of Object.entries(rawMap as Record<string, unknown>)) {
+      const trimmedCorrId = corrId.trim();
+      if (!trimmedCorrId || !rawPair || typeof rawPair !== 'object' || Array.isArray(rawPair)) continue;
+      const pairObj = rawPair as Record<string, unknown>;
+      const lead = parseStoredReviewReceipt(pairObj.lead);
+      const reporter = parseStoredReviewReceipt(pairObj.reporter);
+      if (!lead && !reporter) continue;
+      out[trimmedCorrId] = {
+        ...(lead ? { lead } : {}),
+        ...(reporter ? { reporter } : {}),
+      };
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+  }
+
   function parseReferences(rawJson: unknown): OrcaTeamMessageReferences | null {
     if (typeof rawJson !== 'string' || !rawJson.trim()) return null;
     try {
@@ -330,11 +424,15 @@ export function runOrcaPeerCollabTransaction(
         typeof parsed.correctsMessageId === 'string' && parsed.correctsMessageId.trim().length > 0
           ? parsed.correctsMessageId.trim()
           : undefined;
-      if (!replyToMessageIds.length && !adoptedMessageIds.length && !correctsMessageId) return null;
+      const reviewNotices = parseReviewNotices(parsed.reviewNotices);
+      if (!replyToMessageIds.length && !adoptedMessageIds.length && !correctsMessageId && !reviewNotices) {
+        return null;
+      }
       return {
         ...(replyToMessageIds.length ? { replyToMessageIds } : {}),
         ...(correctsMessageId ? { correctsMessageId } : {}),
         ...(adoptedMessageIds.length ? { adoptedMessageIds } : {}),
+        ...(reviewNotices ? { reviewNotices } : {}),
       };
     } catch {
       return null;
@@ -348,12 +446,24 @@ export function runOrcaPeerCollabTransaction(
       typeof refs.correctsMessageId === 'string' && refs.correctsMessageId.trim().length > 0
         ? refs.correctsMessageId.trim()
         : undefined;
-    if (!replyToMessageIds.length && !adoptedMessageIds.length && !correctsMessageId) return null;
+    const reviewNotices = parseReviewNotices(refs.reviewNotices);
+    if (!replyToMessageIds.length && !adoptedMessageIds.length && !correctsMessageId && !reviewNotices) {
+      return null;
+    }
     return JSON.stringify({
       ...(replyToMessageIds.length ? { replyToMessageIds } : {}),
       ...(correctsMessageId ? { correctsMessageId } : {}),
       ...(adoptedMessageIds.length ? { adoptedMessageIds } : {}),
+      ...(reviewNotices ? { reviewNotices } : {}),
     });
+  }
+
+  function formatBoundedSummaryText(raw: string, maxChars: number): string {
+    const collapsed = raw.replace(/\s+/g, ' ').trim();
+    if (!collapsed) return '';
+    const chars = Array.from(collapsed);
+    if (chars.length <= maxChars) return collapsed;
+    return `${chars.slice(0, Math.max(1, maxChars - 1)).join('').trimEnd()}…`;
   }
 
   function toLinkRecord(row: Record<string, unknown>): OrcaTeamLinkRecord {
@@ -375,6 +485,7 @@ export function runOrcaPeerCollabTransaction(
     const replyToMessageIds = refs?.replyToMessageIds ?? [];
     const adoptedMessageIds = refs?.adoptedMessageIds ?? [];
     const correctsMessageId = refs?.correctsMessageId ?? null;
+    const deliveryStatus = row.delivery_status as OrcaTeamMessageDeliveryStatus;
     return {
       id: String(row.id),
       teamId: String(row.team_id),
@@ -391,9 +502,9 @@ export function runOrcaPeerCollabTransaction(
       correctsMessageId,
       adoptedMessageIds,
       assignmentId: row.assignment_id === null || row.assignment_id === undefined ? null : String(row.assignment_id),
-      body: String(row.body),
+      body: isInvalidatedDeliveryStatus(deliveryStatus) ? '' : String(row.body),
       deliveryMode: row.delivery_mode === 'steer' ? 'steer' : 'queue',
-      deliveryStatus: row.delivery_status as OrcaTeamMessageDeliveryStatus,
+      deliveryStatus,
       mergedIntoMessageId:
         row.merged_into_message_id === null || row.merged_into_message_id === undefined
           ? null
@@ -1559,37 +1670,113 @@ export function runOrcaPeerCollabTransaction(
 
   if (args.action === 'listMessages') {
     const limit = typeof args.limit === 'number' && args.limit > 0 ? Math.min(Math.floor(args.limit), 500) : 200;
+    const summaryMaxChars =
+      typeof args.summaryMaxChars === 'number' && args.summaryMaxChars > 0
+        ? Math.min(Math.floor(args.summaryMaxChars), 2000)
+        : null;
+    const bodySelect = summaryMaxChars
+      ? `CASE WHEN delivery_status IN ('cancelled', 'merged', 'voided_disconnected') THEN '' ELSE substr(body, 1, ${summaryMaxChars * 2 + 16}) END AS body`
+      : `CASE WHEN delivery_status IN ('cancelled', 'merged', 'voided_disconnected') THEN '' ELSE body END AS body`;
+    const cols =
+      `id, team_id, sender_session_id, recipient_session_id, request_id, channel_kind, ` +
+      `link_epoch, message_kind, expects_reply, references_json, assignment_id, ${bodySelect}, ` +
+      `delivery_mode, delivery_status, merged_into_message_id, error_code, error_message, ` +
+      `void_notified_at, revision, created_at, updated_at`;
     let rows: Record<string, unknown>[];
     if (args.callerRole === 'lead') {
       rows = args.channelKind
         ? (db
             .prepare(
-              `SELECT * FROM orca_team_messages WHERE team_id = ? AND channel_kind = ? ORDER BY created_at ASC, rowid ASC LIMIT ?`,
+              `SELECT ${cols} FROM orca_team_messages WHERE team_id = ? AND channel_kind = ? ORDER BY created_at ASC, rowid ASC LIMIT ?`,
             )
             .all(args.teamId, args.channelKind, limit) as Record<string, unknown>[])
         : (db
             .prepare(
-              `SELECT * FROM orca_team_messages WHERE team_id = ? ORDER BY created_at ASC, rowid ASC LIMIT ?`,
+              `SELECT ${cols} FROM orca_team_messages WHERE team_id = ? ORDER BY created_at ASC, rowid ASC LIMIT ?`,
             )
             .all(args.teamId, limit) as Record<string, unknown>[]);
     } else {
       rows = args.channelKind
         ? (db
             .prepare(
-              `SELECT * FROM orca_team_messages
+              `SELECT ${cols} FROM orca_team_messages
                WHERE team_id = ? AND channel_kind = ? AND (sender_session_id = ? OR recipient_session_id = ?)
                ORDER BY created_at ASC, rowid ASC LIMIT ?`,
             )
             .all(args.teamId, args.channelKind, args.callerSessionId, args.callerSessionId, limit) as Record<string, unknown>[])
         : (db
             .prepare(
-              `SELECT * FROM orca_team_messages
+              `SELECT ${cols} FROM orca_team_messages
                WHERE team_id = ? AND (sender_session_id = ? OR recipient_session_id = ?)
                ORDER BY created_at ASC, rowid ASC LIMIT ?`,
             )
             .all(args.teamId, args.callerSessionId, args.callerSessionId, limit) as Record<string, unknown>[]);
     }
-    return { ok: true, messages: rows.map(toMessageRecord) };
+    const messages = rows.map((row) => {
+      const rec = toMessageRecord(row);
+      if (summaryMaxChars && rec.body.length > 0) {
+        return { ...rec, body: formatBoundedSummaryText(rec.body, summaryMaxChars) };
+      }
+      return rec;
+    });
+    return { ok: true, messages };
+  }
+
+  if (args.action === 'recordReviewNoticeReceipt') {
+    return runImmediate(() => {
+      if (!VALID_REVIEW_RECEIPT_STATES.has(args.state)) {
+        return { ok: false, errorCode: 'INVALID_RECEIPT_STATE', message: 'Unsupported review notice receipt state' };
+      }
+      const row = selectMessageById.get(args.reportMessageId) as Record<string, unknown> | undefined;
+      if (!row || row.team_id !== args.teamId || row.channel_kind !== 'lead_report') {
+        return { ok: false, errorCode: 'NOT_FOUND', message: 'Lead report record not found' };
+      }
+      const correctionId = args.correctionId.trim();
+      const clientId = args.clientId.trim();
+      const targetSessionId = args.targetSessionId.trim();
+      if (!correctionId || !clientId || !targetSessionId) {
+        return { ok: false, errorCode: 'INVALID_ARGUMENT', message: 'Missing review notice receipt identifiers' };
+      }
+      const refs = parseReferences(row.references_json) ?? {};
+      const nextReviewNotices: Record<string, OrcaReviewNoticePairReceipts> = {
+        ...(refs.reviewNotices ?? {}),
+      };
+      const prevPair = nextReviewNotices[correctionId] ?? {};
+      const prev = prevPair[args.recipient];
+      if (prev?.state === 'accepted') {
+        return { ok: true, updated: false, message: toMessageRecord(row) };
+      }
+      if (
+        prev?.state === 'unknown'
+        && (args.state === 'rejected' || args.state === 'skipped_inactive')
+      ) {
+        return { ok: true, updated: false, message: toMessageRecord(row) };
+      }
+      const errorCode =
+        typeof args.errorCode === 'string' && args.errorCode.trim().length > 0
+          ? args.errorCode.trim()
+          : undefined;
+      const nextEntry: OrcaReviewNoticeStoredReceipt = {
+        clientId,
+        targetSessionId,
+        state: args.state,
+        ...(errorCode ? { errorCode } : {}),
+        updatedAt: args.now,
+      };
+      nextReviewNotices[correctionId] = {
+        ...prevPair,
+        [args.recipient]: nextEntry,
+      };
+      const encoded = encodeReferences({
+        ...refs,
+        reviewNotices: nextReviewNotices,
+      });
+      db.prepare(
+        `UPDATE orca_team_messages SET references_json = ?, updated_at = ? WHERE id = ?`,
+      ).run(encoded, args.now, args.reportMessageId);
+      const updated = selectMessageById.get(args.reportMessageId) as Record<string, unknown>;
+      return { ok: true, updated: true, message: toMessageRecord(updated) };
+    });
   }
 
   if (args.action === 'getMessageById') {
@@ -1710,7 +1897,11 @@ export function runOrcaPeerCollabTransaction(
           `SELECT
              id, team_id, sender_session_id, recipient_session_id, request_id, channel_kind,
              link_epoch, message_kind, expects_reply, references_json, assignment_id,
-             CASE WHEN channel_kind = 'lead_report' OR message_kind = 'correction' THEN body ELSE '' END AS body,
+             CASE
+               WHEN delivery_status IN ('cancelled', 'merged', 'voided_disconnected') THEN ''
+               WHEN channel_kind = 'lead_report' OR message_kind = 'correction' THEN substr(body, 1, 512)
+               ELSE ''
+             END AS body,
              delivery_mode, delivery_status, merged_into_message_id,
              error_code, error_message, void_notified_at, revision, created_at, updated_at
            FROM orca_team_messages

@@ -157,7 +157,13 @@ async function openRealHostOrcaEnv(opts = {}) {
 
   const maker = createFakeMaker();
   const hubEvents = { publish: () => {} };
-  const persist = createHostMessageStore({ getOwner: getCurrentDbClientSnapshot, publish: hubEvents.publish });
+  const rawPersist = createHostMessageStore({ getOwner: getCurrentDbClientSnapshot, publish: hubEvents.publish });
+  const persist = async (...persistArgs) => {
+    if (opts.onPersistMessage) {
+      await opts.onPersistMessage(...persistArgs);
+    }
+    return rawPersist(...persistArgs);
+  };
   const maintenance = createMaintenanceDrain(idleMaintenanceSources(), () => {});
   const pendingSwitches = new Map();
   const provider = {
@@ -192,6 +198,14 @@ async function openRealHostOrcaEnv(opts = {}) {
   const origCreate = maker.createSession.bind(maker);
   maker.createSession = async (createOpts) => {
     const session = await origCreate(createOpts);
+    const origSend = session.send.bind(session);
+    session.send = async (payload, sendOpts = {}) => {
+      if (opts.onSessionSend) {
+        const override = await opts.onSessionSend(session.id, payload, sendOpts, origSend);
+        if (override !== undefined) return override;
+      }
+      return origSend(payload, sendOpts);
+    };
     const origSteer = session.steer.bind(session);
     session.steer = async (payload, steerOpts = {}) => {
       if (opts.onSteerToAgent) {
@@ -4041,5 +4055,657 @@ test('4.05-N r4: real Host auto-resume inherits unresolved explicit report only 
     } finally {
       await hMan.closeWithoutDelete();
     }
+  });
+});
+
+test('SB-4.06/4.09/4.10-N: Host parallel independent review notices, queue-vs-active-vs-held receipts, concurrent worker C, and single-side unknown/rejected/archived recovery', async () => {
+  await withPeerCollabFlag(true, async () => {
+    const createDeferred = () => {
+      let resolve;
+      const promise = new Promise((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    };
+
+    let gateLead = true;
+    let leadGate = createDeferred();
+    let gateReporter = false;
+    let reporterGate = createDeferred();
+    let leadFault = 'none';
+    let reporterFault = 'none';
+    const hostSendStarts = [];
+
+    const h1 = await openRealHostOrcaEnv({
+      onPersistMessage: async (sid, msg) => {
+        const cid = typeof msg?.clientId === 'string' ? msg.clientId : '';
+        if (sid === 'lead-hsb1' && leadFault === 'unknown' && cid.startsWith('orca-peer-review:')) {
+          throw new Error('simulated-host-lead-persist-unknown');
+        }
+      },
+      onSessionSend: async (sid, payload, sendOpts, origSend) => {
+        const text = typeof payload === 'string' ? payload : String(payload?.content ?? '');
+        if (text.includes('kind: report_review_needed')) {
+          const corrId = text.match(/correction_id:\s*([^,)\s]+)/)?.[1] ?? '';
+          const role = sid === 'lead-hsb1' ? 'lead' : 'reporter';
+          hostSendStarts.push({ sid, corrId, role });
+          if (sid === 'lead-hsb1' && gateLead) {
+            await leadGate.promise;
+          }
+          if (sid === 'hsb1-rep' && gateReporter) {
+            await reporterGate.promise;
+          }
+          if (sid === 'lead-hsb1' && leadFault === 'rejected') {
+            throw new Error('simulated-host-lead-rejected');
+          }
+          if (sid === 'hsb1-rep' && reporterFault === 'rejected') {
+            throw new Error('simulated-host-reporter-rejected');
+          }
+        }
+        return origSend(payload, sendOpts);
+      },
+    });
+    const { profileDir, ownerId } = h1;
+    seedTeam(h1.rawDb, 'team-hsb1', 'lead-hsb1', [
+      { workerId: 'whsb1-rep', sessionId: 'hsb1-rep', label: 'Reporter' },
+      { workerId: 'whsb1-lin', sessionId: 'hsb1-lin', label: 'Linux' },
+      { workerId: 'whsb1-c', sessionId: 'hsb1-c', label: 'WorkerC' },
+      { workerId: 'whsb1-d', sessionId: 'hsb1-d', label: 'WorkerD' },
+    ]);
+    await h1.hub.setTeamLinks({
+      teamId: 'team-hsb1',
+      actor: 'lead',
+      changes: [
+        { memberASessionId: 'hsb1-rep', memberBSessionId: 'hsb1-lin', action: 'connect' },
+        { memberASessionId: 'hsb1-c', memberBSessionId: 'hsb1-d', action: 'connect' },
+      ],
+    });
+
+    const m1 = await h1.hub.sendPeerMessage({
+      senderSessionId: 'hsb1-lin',
+      recipientSessionId: 'hsb1-rep',
+      requestId: 'hsb1-m1',
+      messageKind: 'notice',
+      expectsReply: false,
+      body: 'Host Linux 49/50',
+    });
+    assert.equal(m1.ok, true);
+    await settleUntil(() => (h1.deliveredTurns.get('hsb1-rep')?.length ?? 0) === 1, 'rep received m1');
+    await h1.finishTurn('hsb1-rep', 'Noted m1');
+    const r1 = await h1.hub.recordLeadReportAdoption({
+      teamId: 'team-hsb1',
+      reporterSessionId: 'hsb1-rep',
+      leadSessionId: 'lead-hsb1',
+      reportId: 'R-HSB1-1',
+      adoptedMessageIds: [m1.message.id],
+      summary: 'Host Report 1',
+    });
+    assert.equal(r1.ok, true);
+
+    await h1.makeBusy('hsb1-d');
+    const heldCd = await h1.hub.sendPeerMessage({
+      senderSessionId: 'hsb1-c',
+      recipientSessionId: 'hsb1-d',
+      requestId: 'hsb1-cd-held',
+      messageKind: 'notice',
+      expectsReply: false,
+      body: 'HOST_CD_HELD_FIRST',
+    });
+    assert.equal(heldCd.ok, true);
+    h1.coordinator.hold('hsb1-d', heldCd.message.id);
+
+    const c1Promise = h1.hub.sendPeerMessage({
+      senderSessionId: 'hsb1-lin',
+      recipientSessionId: 'hsb1-rep',
+      requestId: 'hsb1-c1',
+      messageKind: 'correction',
+      expectsReply: false,
+      correctsMessageId: m1.message.id,
+      body: 'Host Linux revised 47/50',
+    });
+    await settleUntil(
+      () => h1.coordinator.hasQueuedItemWhere('hsb1-rep', (item) => String(item.clientId).includes(':reporter')),
+      'Host reporter review notice queued before Lead unblocked',
+    );
+    await h1.finishTurn('hsb1-rep', 'Noted c1 while Lead still blocked');
+    await settleUntil(
+      () => (h1.deliveredTurns.get('hsb1-rep') ?? []).some((t) => String(t.clientId).includes(':reporter')),
+      'Host reporter received notice before Lead unblocked',
+    );
+    assert.equal((h1.deliveredTurns.get('lead-hsb1') ?? []).some((t) => String(t.clientId).includes(':lead')), false);
+
+    const cd2 = await h1.hub.sendPeerMessage({
+      senderSessionId: 'hsb1-c',
+      recipientSessionId: 'hsb1-d',
+      requestId: 'hsb1-cd-second',
+      messageKind: 'notice',
+      expectsReply: false,
+      body: 'HOST_CD_SECOND',
+    });
+    assert.equal(cd2.ok, true);
+    const dPending = h1.coordinator.getQueueControlSnapshot('hsb1-d').pendingQueue;
+    assert.deepEqual(dPending.map((q) => q.clientId), [heldCd.message.id, cd2.message.id]);
+    assert.equal(dPending[0]?.held, true);
+
+    leadGate.resolve();
+    const c1 = await c1Promise;
+    assert.equal(c1.ok, true);
+    await h1.finishTurn('hsb1-rep', 'Ack c1');
+    await h1.finishTurn('lead-hsb1', 'Lead ack c1');
+
+    gateLead = false;
+    const mSwap = await h1.hub.sendPeerMessage({
+      senderSessionId: 'hsb1-lin',
+      recipientSessionId: 'hsb1-rep',
+      requestId: 'hsb1-mswap',
+      messageKind: 'notice',
+      expectsReply: false,
+      body: 'Host swap evidence v1',
+    });
+    assert.equal(mSwap.ok, true);
+    while (h1.maker.getSession('hsb1-rep')?.isTurnRunning?.()) {
+      await h1.finishTurn('hsb1-rep', 'Noted mSwap');
+    }
+    const cSwap = await h1.hub.sendPeerMessage({
+      senderSessionId: 'hsb1-lin',
+      recipientSessionId: 'hsb1-rep',
+      requestId: 'hsb1-cswap',
+      messageKind: 'correction',
+      expectsReply: false,
+      correctsMessageId: mSwap.message.id,
+      body: 'Host swap evidence v2',
+    });
+    assert.equal(cSwap.ok, true);
+    while (h1.maker.getSession('hsb1-rep')?.isTurnRunning?.()) {
+      await h1.finishTurn('hsb1-rep', 'Noted cSwap');
+    }
+    gateReporter = true;
+    reporterGate = createDeferred();
+    const rSwappedPromise = h1.hub.recordLeadReportAdoption({
+      teamId: 'team-hsb1',
+      reporterSessionId: 'hsb1-rep',
+      leadSessionId: 'lead-hsb1',
+      reportId: 'R-HSB1-SWAPPED',
+      adoptedMessageIds: [mSwap.message.id],
+      summary: 'Swapped direction report',
+    });
+    await settleUntil(
+      () => (h1.deliveredTurns.get('lead-hsb1') ?? []).some((t) => t.text.includes('report_id: R-HSB1-SWAPPED')),
+      'Host Lead received notice before Reporter unblocked',
+    );
+    assert.equal(
+      (h1.deliveredTurns.get('hsb1-rep') ?? []).some((t) => t.text.includes('report_id: R-HSB1-SWAPPED')),
+      false,
+    );
+    reporterGate.resolve();
+    const rSwapped = await rSwappedPromise;
+    assert.equal(rSwapped.ok, true);
+    while (h1.maker.getSession('hsb1-rep')?.isTurnRunning?.()) {
+      await h1.finishTurn('hsb1-rep', 'Ack swapped');
+    }
+    while (h1.maker.getSession('lead-hsb1')?.isTurnRunning?.()) {
+      await h1.finishTurn('lead-hsb1', 'Lead ack swapped');
+    }
+
+    gateReporter = false;
+    await h1.orca.dispatcher.dispatchOrEnqueueOrcaInterAgentMessage({
+      targetSessionId: 'lead-hsb1',
+      rawContent: 'Lead busy turn before c3',
+      source: 'worker',
+      senderLabel: 'WorkerC',
+      workerId: 'whsb1-c',
+      meta: { source: 'host-test/sb1', context: 'busy-lead' },
+    });
+    const c3 = await h1.hub.sendPeerMessage({
+      senderSessionId: 'hsb1-lin',
+      recipientSessionId: 'hsb1-rep',
+      requestId: 'hsb1-c3-queued',
+      messageKind: 'correction',
+      expectsReply: false,
+      correctsMessageId: m1.message.id,
+      body: 'Host Linux revised 45/50 queued',
+    });
+    const drainSession = async (sid, label) => {
+      for (let step = 0; step < 8; step += 1) {
+        if (h1.maker.getSession(sid)?.isTurnRunning?.()) {
+          await h1.finishTurn(sid, `${label}-${step}`);
+        }
+        const pending = h1.coordinator.getQueueControlSnapshot(sid).pendingQueue;
+        const activeIds = h1.coordinator.getActiveInputClientIds(sid);
+        if (pending.length === 0 && activeIds.length === 0 && !h1.maker.getSession(sid)?.isTurnRunning?.()) break;
+        await settleUntil(
+          () =>
+            h1.maker.getSession(sid)?.isTurnRunning?.() === true
+            || (h1.coordinator.getQueueControlSnapshot(sid).pendingQueue.length === 0
+              && h1.coordinator.getActiveInputClientIds(sid).length === 0),
+          `${label} drain step ${step}`,
+        );
+      }
+    };
+
+    assert.equal(c3.ok, true);
+    await drainSession('hsb1-rep', 'Ack c3');
+    const qView = await h1.hub.listPendingReportReviews({ teamId: 'team-hsb1', reportId: 'R-HSB1-1' });
+    assert.equal(qView.reviews[0]?.receiptsByCorrectionId?.[c3.message.id]?.lead.state, 'queued');
+    assert.equal(qView.reviews[0]?.receiptsByCorrectionId?.[c3.message.id]?.lead.queuePosition, 1);
+
+    await h1.finishTurn('lead-hsb1', 'Finish busy Lead turn');
+    await settleUntil(
+      () =>
+        h1.coordinator.getActiveInputClientIds('lead-hsb1').some((id) => id.includes(`:${c3.message.id}:lead`))
+        && h1.maker.getSession('lead-hsb1')?.isTurnRunning() === true
+        && (h1.deliveredTurns.get('lead-hsb1') ?? []).some((t) => String(t.clientId).includes(`:${c3.message.id}:lead`)),
+      'Host Lead queued review notice became active turn',
+    );
+    const activeView = await h1.hub.listPendingReportReviews({ teamId: 'team-hsb1', reportId: 'R-HSB1-1' });
+    assert.equal(activeView.reviews[0]?.receiptsByCorrectionId?.[c3.message.id]?.lead.state, 'active');
+    await h1.finishTurn('lead-hsb1', 'Finish Lead c3 turn');
+    await settleUntil(
+      () => !h1.coordinator.getActiveInputClientIds('lead-hsb1').some((id) => id.includes(`:${c3.message.id}:lead`)),
+      'Host Lead c3 active turn cleared',
+    );
+    const acceptedView = await h1.hub.listPendingReportReviews({ teamId: 'team-hsb1', reportId: 'R-HSB1-1' });
+    assert.equal(acceptedView.reviews[0]?.receiptsByCorrectionId?.[c3.message.id]?.lead.state, 'accepted');
+
+    leadFault = 'unknown';
+    const c4 = await h1.hub.sendPeerMessage({
+      senderSessionId: 'hsb1-lin',
+      recipientSessionId: 'hsb1-rep',
+      requestId: 'hsb1-c4-unk',
+      messageKind: 'correction',
+      expectsReply: false,
+      correctsMessageId: m1.message.id,
+      body: 'Host Linux revised 44/50 Lead unknown',
+    });
+    assert.equal(c4.ok, true);
+    await drainSession('hsb1-rep', 'Ack c4');
+    await drainSession('lead-hsb1', 'Finish c4 fake Lead turn');
+    const flushUnk = await h1.hub.flushPendingReviewNotices({ teamId: 'team-hsb1' });
+    const c4Rec = flushUnk.receipts.find((r) => r.correctionId === c4.message.id);
+    assert.equal(c4Rec?.lead.state, 'unknown');
+    assert.equal(c4Rec?.reporter.state, 'accepted');
+    assert.equal(flushUnk.notifiedReviewKeys.includes(`${r1.message.id}:${c4.message.id}`), false);
+    assert.equal(hostSendStarts.filter((e) => e.corrId === c4.message.id && e.role === 'lead').length, 1);
+
+    leadFault = 'none';
+    const mRepRej = await h1.hub.sendPeerMessage({
+      senderSessionId: 'hsb1-lin',
+      recipientSessionId: 'hsb1-rep',
+      requestId: 'hsb1-mreprej',
+      messageKind: 'notice',
+      expectsReply: false,
+      body: 'Host rep-rej v1',
+    });
+    assert.equal(mRepRej.ok, true);
+    await h1.finishTurn('hsb1-rep', 'Noted mRepRej');
+    const c5 = await h1.hub.sendPeerMessage({
+      senderSessionId: 'hsb1-lin',
+      recipientSessionId: 'hsb1-rep',
+      requestId: 'hsb1-c5-rep-rej',
+      messageKind: 'correction',
+      expectsReply: false,
+      correctsMessageId: mRepRej.message.id,
+      body: 'Host Linux revised 43/50 Reporter rejected',
+    });
+    assert.equal(c5.ok, true);
+    await h1.finishTurn('hsb1-rep', 'Noted c5 peer');
+    reporterFault = 'rejected';
+    const rRepRej = await h1.hub.recordLeadReportAdoption({
+      teamId: 'team-hsb1',
+      reporterSessionId: 'hsb1-rep',
+      leadSessionId: 'lead-hsb1',
+      reportId: 'R-HSB1-REPREJ',
+      adoptedMessageIds: [mRepRej.message.id],
+      summary: 'Report for reporter-rejected check',
+    });
+    assert.equal(rRepRej.ok, true);
+    while (h1.maker.getSession('lead-hsb1')?.isTurnRunning?.()) {
+      await h1.finishTurn('lead-hsb1', 'Lead ack c5');
+    }
+    const flushRepRej = await h1.hub.flushPendingReviewNotices({ teamId: 'team-hsb1' });
+    const c5Rec = flushRepRej.receipts.find((r) => r.reportMessageId === rRepRej.message.id && r.correctionId === c5.message.id);
+    assert.equal(c5Rec?.lead.state, 'accepted');
+    assert.equal(c5Rec?.reporter.state, 'rejected');
+    assert.equal(flushRepRej.notifiedReviewKeys.includes(`${rRepRej.message.id}:${c5.message.id}`), false);
+
+    const leadC5BeforeRetry = hostSendStarts.filter((e) => e.corrId === c5.message.id && e.role === 'lead').length;
+    reporterFault = 'none';
+    const flushRepRec = await h1.hub.flushPendingReviewNotices({ teamId: 'team-hsb1' });
+    assert.equal(flushRepRec.notifiedReviewKeys.includes(`${rRepRej.message.id}:${c5.message.id}`), true);
+    assert.equal(hostSendStarts.filter((e) => e.corrId === c5.message.id && e.role === 'lead').length, leadC5BeforeRetry);
+    while (h1.maker.getSession('hsb1-rep')?.isTurnRunning?.()) {
+      await h1.finishTurn('hsb1-rep', 'Rep ack c5');
+    }
+
+    const mArch = await h1.hub.sendPeerMessage({
+      senderSessionId: 'hsb1-lin',
+      recipientSessionId: 'hsb1-rep',
+      requestId: 'hsb1-march',
+      messageKind: 'notice',
+      expectsReply: false,
+      body: 'Host arch v1',
+    });
+    assert.equal(mArch.ok, true);
+    await h1.finishTurn('hsb1-rep', 'Noted mArch');
+    const c6 = await h1.hub.sendPeerMessage({
+      senderSessionId: 'hsb1-lin',
+      recipientSessionId: 'hsb1-rep',
+      requestId: 'hsb1-c6-archived',
+      messageKind: 'correction',
+      expectsReply: false,
+      correctsMessageId: mArch.message.id,
+      body: 'Host Linux revised 42/50 archived reporter',
+    });
+    assert.equal(c6.ok, true);
+    await h1.finishTurn('hsb1-rep', 'Noted c6 peer');
+    h1.rawDb.prepare(`UPDATE orca_workers SET status = 'archived' WHERE session_id = 'hsb1-rep'`).run();
+    leadFault = 'rejected';
+    const rArch = await h1.hub.recordLeadReportAdoption({
+      teamId: 'team-hsb1',
+      reporterSessionId: 'hsb1-rep',
+      leadSessionId: 'lead-hsb1',
+      reportId: 'R-HSB1-ARCH',
+      adoptedMessageIds: [mArch.message.id],
+      summary: 'Report whose reporter was archived',
+    });
+    assert.equal(rArch.ok, true);
+    const flushArchBlocked = await h1.hub.flushPendingReviewNotices({ teamId: 'team-hsb1' });
+    const c6Rec = flushArchBlocked.receipts.find((r) => r.reportMessageId === rArch.message.id && r.correctionId === c6.message.id);
+    assert.equal(c6Rec?.lead.state, 'rejected');
+    assert.equal(c6Rec?.reporter.state, 'skipped_inactive');
+    assert.equal(flushArchBlocked.notifiedReviewKeys.includes(`${rArch.message.id}:${c6.message.id}`), false);
+
+    leadFault = 'none';
+    const flushArchOk = await h1.hub.flushPendingReviewNotices({ teamId: 'team-hsb1' });
+    assert.equal(flushArchOk.notifiedReviewKeys.includes(`${rArch.message.id}:${c6.message.id}`), true);
+    while (h1.maker.getSession('lead-hsb1')?.isTurnRunning?.()) {
+      await h1.finishTurn('lead-hsb1', 'Lead ack c6');
+    }
+    await h1.closeWithoutDelete();
+
+    const restartSendStarts = [];
+    const h2 = await openRealHostOrcaEnv({
+      profileDir,
+      ownerId,
+      onSessionSend: async (sid, payload, sendOpts, origSend) => {
+        const text = typeof payload === 'string' ? payload : String(payload?.content ?? '');
+        if (text.includes('kind: report_review_needed')) {
+          const corrId = text.match(/correction_id:\s*([^,)\s]+)/)?.[1] ?? '';
+          const role = sid === 'lead-hsb1' ? 'lead' : 'reporter';
+          restartSendStarts.push({ sid, corrId, role });
+        }
+        return origSend(payload, sendOpts);
+      },
+    });
+    const rec = await h2.hub.recoverPeerCollabOnStartup({ teamId: 'team-hsb1' });
+    assert.equal(restartSendStarts.some((e) => e.corrId === c4.message.id && e.role === 'lead'), false);
+    assert.equal(restartSendStarts.some((e) => e.corrId === c4.message.id && e.role === 'reporter'), false);
+    assert.equal(rec.reviewNoticeReceipts.find((r) => r.correctionId === c4.message.id)?.lead.state, 'unknown');
+
+    const c4LeadCid = `orca-peer-review:${r1.message.id}:${c4.message.id}:lead`;
+    h2.rawDb
+      .prepare(`INSERT INTO messages (id, session_id, client_id, role, content, created_at) VALUES (?, ?, ?, 'user', ?, ?)`)
+      .run('msg_host_late_c4', 'lead-hsb1', c4LeadCid, 'late-accepted', Date.now());
+    const afterLateView = await h2.hub.listPendingReportReviews({ teamId: 'team-hsb1', reportId: 'R-HSB1-1' });
+    assert.equal(afterLateView.reviews[0]?.receiptsByCorrectionId?.[c4.message.id]?.lead.state, 'accepted');
+    const afterLateFlush = await h2.hub.flushPendingReviewNotices({ teamId: 'team-hsb1' });
+    assert.equal(afterLateFlush.notifiedReviewKeys.includes(`${r1.message.id}:${c4.message.id}`), true);
+    assert.equal(restartSendStarts.some((e) => e.corrId === c4.message.id && e.role === 'lead'), false);
+    await h2.closeWithoutDelete();
+  });
+});
+
+test('SB-3.05/4.06/4.07/4.11/5.01-N: Host negative controls, uncertain-to-confirmed correction, correction-before-adoption, bounded summary, authorized detail, and invalidated body protection', async () => {
+  await withPeerCollabFlag(true, async () => {
+    let throwSteerUncertain = false;
+    const h = await openRealHostOrcaEnv({
+      onSteerToAgent: async (sid, payload) => {
+        const text = typeof payload === 'string' ? payload : String(payload.content ?? '');
+        if (throwSteerUncertain && sid === 'hsb2-rep' && text.includes('HOST_UNCERTAIN_CORR_411')) {
+          throw new Error('simulated-host-steer-drop');
+        }
+      },
+    });
+    seedTeam(h.rawDb, 'team-hsb2', 'lead-hsb2', [
+      { workerId: 'whsb2-rep', sessionId: 'hsb2-rep', label: 'Reporter' },
+      { workerId: 'whsb2-lin', sessionId: 'hsb2-lin', label: 'Linux' },
+      { workerId: 'whsb2-out', sessionId: 'hsb2-out', label: 'Outsider' },
+    ]);
+    await h.hub.setTeamLinks({
+      teamId: 'team-hsb2',
+      actor: 'lead',
+      changes: [{ memberASessionId: 'hsb2-rep', memberBSessionId: 'hsb2-lin', action: 'connect' }],
+    });
+
+    const m1 = await h.hub.sendPeerMessage({
+      senderSessionId: 'hsb2-lin',
+      recipientSessionId: 'hsb2-rep',
+      requestId: 'hsb2-m1',
+      messageKind: 'notice',
+      expectsReply: false,
+      body: 'Host M1',
+    });
+    await settleUntil(() => (h.deliveredTurns.get('hsb2-rep')?.length ?? 0) === 1, 'm1');
+    await h.finishTurn('hsb2-rep', 'Noted m1');
+    const m2 = await h.hub.sendPeerMessage({
+      senderSessionId: 'hsb2-lin',
+      recipientSessionId: 'hsb2-rep',
+      requestId: 'hsb2-m2',
+      messageKind: 'notice',
+      expectsReply: false,
+      body: 'Host M2',
+    });
+    await settleUntil(() => (h.deliveredTurns.get('hsb2-rep')?.length ?? 0) === 2, 'm2');
+    await h.finishTurn('hsb2-rep', 'Noted m2');
+    const mUnadopted = await h.hub.sendPeerMessage({
+      senderSessionId: 'hsb2-lin',
+      recipientSessionId: 'hsb2-rep',
+      requestId: 'hsb2-unadopted',
+      messageKind: 'notice',
+      expectsReply: false,
+      body: 'Host unadopted',
+    });
+    await settleUntil(() => (h.deliveredTurns.get('hsb2-rep')?.length ?? 0) === 3, 'unadopted');
+    await h.finishTurn('hsb2-rep', 'Noted unadopted');
+
+    const cEarly = await h.hub.sendPeerMessage({
+      senderSessionId: 'hsb2-lin',
+      recipientSessionId: 'hsb2-rep',
+      requestId: 'hsb2-c-early',
+      messageKind: 'correction',
+      expectsReply: false,
+      correctsMessageId: m2.message.id,
+      body: 'Host correction before adoption',
+    });
+    assert.equal(cEarly.ok, true);
+    await settleUntil(() => (h.deliveredTurns.get('hsb2-rep')?.length ?? 0) === 4, 'cEarly');
+    await h.finishTurn('hsb2-rep', 'Noted cEarly');
+    assert.equal((h.deliveredTurns.get('lead-hsb2') ?? []).length, 0);
+
+    const r1 = await h.hub.recordLeadReportAdoption({
+      teamId: 'team-hsb2',
+      reporterSessionId: 'hsb2-rep',
+      leadSessionId: 'lead-hsb2',
+      reportId: 'R-HSB2-1',
+      adoptedMessageIds: [m1.message.id, m2.message.id],
+      summary: 'Host R1',
+    });
+    assert.equal(r1.ok, true);
+    assert.equal(
+      (h.deliveredTurns.get('lead-hsb2') ?? []).some((t) => t.clientId === `orca-peer-review:${r1.message.id}:${cEarly.message.id}:lead`),
+      true,
+    );
+    await h.finishTurn('lead-hsb2', 'Lead ack early');
+    await h.finishTurn('hsb2-rep', 'Rep ack early');
+
+    const leadBeforeNeg = (h.deliveredTurns.get('lead-hsb2') ?? []).length;
+    await h.hub.sendPeerMessage({
+      senderSessionId: 'hsb2-lin',
+      recipientSessionId: 'hsb2-rep',
+      requestId: 'hsb2-plain',
+      messageKind: 'notice',
+      expectsReply: false,
+      body: 'Host plain notice',
+    });
+    await h.finishTurn('hsb2-rep', 'Ack plain');
+    await h.hub.sendPeerMessage({
+      senderSessionId: 'hsb2-lin',
+      recipientSessionId: 'hsb2-rep',
+      requestId: 'hsb2-corr-unadopted',
+      messageKind: 'correction',
+      expectsReply: false,
+      correctsMessageId: mUnadopted.message.id,
+      body: 'Host correction unadopted',
+    });
+    await h.finishTurn('hsb2-rep', 'Ack corr unadopted');
+    assert.equal((h.deliveredTurns.get('lead-hsb2') ?? []).length, leadBeforeNeg);
+
+    await h.makeBusy('hsb2-rep');
+    throwSteerUncertain = true;
+    const cUnc = await h.hub.sendPeerMessage({
+      senderSessionId: 'hsb2-lin',
+      recipientSessionId: 'hsb2-rep',
+      requestId: 'hsb2-corr-unc',
+      messageKind: 'correction',
+      expectsReply: false,
+      correctsMessageId: m1.message.id,
+      delivery: 'steer',
+      body: 'HOST_UNCERTAIN_CORR_411',
+    });
+    throwSteerUncertain = false;
+    assert.equal(cUnc.ok, false);
+    assert.equal(cUnc.errorCode, 'DELIVERY_UNKNOWN');
+    assert.equal((h.deliveredTurns.get('lead-hsb2') ?? []).length, leadBeforeNeg);
+
+    const uncQueuedItem = h.coordinator
+      .getQueueControlSnapshot('hsb2-rep')
+      .pendingQueue.find((item) => item.clientId === cUnc.record.id);
+    assert.ok(uncQueuedItem);
+    await h.hub.confirmPeerMessageDelivered({
+      sessionId: 'hsb2-rep',
+      item: uncQueuedItem,
+      mode: 'reconcile',
+    });
+    assert.equal(
+      (h.deliveredTurns.get('lead-hsb2') ?? []).some((t) => t.clientId === `orca-peer-review:${r1.message.id}:${cUnc.record.id}:lead`),
+      true,
+    );
+    await h.finishTurn('lead-hsb2', 'Lead ack unc');
+    await h.finishTurn('hsb2-rep', 'Rep drain busy');
+    while (h.maker.getSession('hsb2-rep')?.isTurnRunning?.()) {
+      await h.finishTurn('hsb2-rep', 'Rep ack unc notice');
+    }
+    while (h.maker.getSession('lead-hsb2')?.isTurnRunning?.()) {
+      await h.finishTurn('lead-hsb2', 'Lead drain autobridge');
+    }
+
+    const tailMarker = 'TAIL_SECRET_HOST_LONG_CORR_7744';
+    const longCorr = await h.hub.sendPeerMessage({
+      senderSessionId: 'hsb2-lin',
+      recipientSessionId: 'hsb2-rep',
+      requestId: 'hsb2-long-corr',
+      messageKind: 'correction',
+      expectsReply: false,
+      correctsMessageId: m1.message.id,
+      body: `Host short headline 47/50. ${'H'.repeat(2100)} ${tailMarker}`,
+    });
+    assert.equal(longCorr.ok, true);
+    const expectedLongLeadCid = `orca-peer-review:${r1.message.id}:${longCorr.message.id}:lead`;
+    await settleUntil(
+      () => (h.deliveredTurns.get('lead-hsb2') ?? []).some((t) => t.clientId === expectedLongLeadCid),
+      'Host Lead received bounded long-correction notice',
+    );
+    await h.finishTurn('lead-hsb2', 'Lead ack long');
+    while (h.maker.getSession('hsb2-rep')?.isTurnRunning?.()) {
+      await h.finishTurn('hsb2-rep', 'Rep drain long');
+    }
+
+    const leadNotice = (h.deliveredTurns.get('lead-hsb2') ?? []).find((t) => t.clientId === expectedLongLeadCid);
+    assert.ok(leadNotice);
+    assert.equal(leadNotice.text.includes(`correction_id: ${longCorr.message.id}`), true);
+    assert.equal(leadNotice.text.includes(tailMarker), false);
+
+    const summaryList = await h.hub.listTeamMessages({
+      teamId: 'team-hsb2',
+      callerSessionId: 'lead-hsb2',
+      summaryMaxChars: 160,
+    });
+    assert.equal(summaryList.ok, true);
+    assert.equal(summaryList.messages.find((m) => m.id === longCorr.message.id)?.body.includes(tailMarker), false);
+
+    const detailLead = await h.hub.getTeamMessageDetail({
+      teamId: 'team-hsb2',
+      messageId: longCorr.message.id,
+      callerSessionId: 'lead-hsb2',
+    });
+    assert.equal(detailLead.ok && detailLead.message.body.includes(tailMarker), true);
+    const detailOut = await h.hub.getTeamMessageDetail({
+      teamId: 'team-hsb2',
+      messageId: longCorr.message.id,
+      callerSessionId: 'hsb2-out',
+    });
+    assert.equal(detailOut.ok, false);
+    assert.equal(detailOut.errorCode, 'NOT_AUTHORIZED');
+
+    await h.makeBusy('hsb2-rep');
+    const mCancel = await h.hub.sendPeerMessage({
+      senderSessionId: 'hsb2-lin',
+      recipientSessionId: 'hsb2-rep',
+      requestId: 'hsb2-cancel',
+      body: 'SECRET_CANCEL_TEXT_HOST',
+    });
+    assert.equal(mCancel.ok, true);
+    assert.equal((await h.hub.cancelPeerQueuedMessage({
+      callerSessionId: 'hsb2-lin',
+      targetSessionId: 'hsb2-rep',
+      messageId: mCancel.message.id,
+    })).ok, true);
+    const mM1 = await h.hub.sendPeerMessage({
+      senderSessionId: 'hsb2-lin',
+      recipientSessionId: 'hsb2-rep',
+      requestId: 'hsb2-merge-1',
+      body: 'HOST_SURVIVOR_DRAFT',
+    });
+    const mM2 = await h.hub.sendPeerMessage({
+      senderSessionId: 'hsb2-lin',
+      recipientSessionId: 'hsb2-rep',
+      requestId: 'hsb2-merge-2',
+      body: 'SECRET_ABSORBED_TEXT_HOST',
+    });
+    assert.equal((await h.hub.mergePeerQueuedMessages({
+      callerSessionId: 'hsb2-lin',
+      targetSessionId: 'hsb2-rep',
+      messageIds: [mM1.message.id, mM2.message.id],
+      mergedBody: 'HOST_VALID_MERGED',
+    })).ok, true);
+    const mVoid = await h.hub.sendPeerMessage({
+      senderSessionId: 'hsb2-lin',
+      recipientSessionId: 'hsb2-rep',
+      requestId: 'hsb2-void',
+      body: 'SECRET_VOIDED_TEXT_HOST',
+    });
+    await h.hub.setTeamLinks({
+      teamId: 'team-hsb2',
+      actor: 'lead',
+      changes: [{ memberASessionId: 'hsb2-rep', memberBSessionId: 'hsb2-lin', action: 'disconnect' }],
+    });
+
+    for (const [id, secret] of [
+      [mCancel.message.id, 'SECRET_CANCEL_TEXT_HOST'],
+      [mM2.message.id, 'SECRET_ABSORBED_TEXT_HOST'],
+      [mVoid.message.id, 'SECRET_VOIDED_TEXT_HOST'],
+    ]) {
+      const d = await h.hub.getTeamMessageDetail({
+        teamId: 'team-hsb2',
+        messageId: id,
+        callerSessionId: 'lead-hsb2',
+      });
+      assert.equal(d.ok, false);
+      assert.equal(d.errorCode, 'MESSAGE_BODY_UNAVAILABLE');
+      assert.equal(d.record?.body, '');
+      const listed = await h.hub.listTeamMessages({ teamId: 'team-hsb2', callerSessionId: 'lead-hsb2' });
+      assert.equal(listed.ok && listed.messages.some((m) => m.body.includes(secret)), false);
+    }
+    await h.closeWithoutDelete();
   });
 });

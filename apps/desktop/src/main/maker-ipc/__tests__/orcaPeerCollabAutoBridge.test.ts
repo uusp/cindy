@@ -28,7 +28,10 @@ import {
 } from '../../localDb/worker/opHandlers/orcaPeerCollabTx.js';
 import { AgentInputCoordinator } from '../agent-input-coordinator.desktop.js';
 import { AutoResumeBookkeeping } from '../autoResumeBookkeeping.js';
-import { createOrcaInterAgentDispatcher } from '../orcaInterAgentDispatcher.js';
+import {
+  createOrcaInterAgentDispatcher,
+  type DispatchOrcaInterAgentMessageResult,
+} from '../orcaInterAgentDispatcher.js';
 import {
   createDbOrcaTeamResolvers,
   createOrcaPeerCollabHub,
@@ -133,7 +136,12 @@ interface DesktopPr4HarnessOptions {
   onWrapTx?: (args: OrcaPeerCollabTxArgs) => void | OrcaPeerCollabTxResult | Promise<void | OrcaPeerCollabTxResult>;
   onResolveTeamContext?: (sessionId: string) => void | Promise<void>;
   onSteerToAgent?: (sessionId: string, text: string, sendOpts: Record<string, unknown>) => void | Promise<void>;
-  onDispatchHostNotice?: (params: { clientId: string; targetSessionId: string }) => void | Promise<void>;
+  onDispatchHostNotice?: (params: {
+    clientId: string;
+    targetSessionId: string;
+    rawContent: string;
+    agentText: string;
+  }) => void | DispatchOrcaInterAgentMessageResult | Promise<void | DispatchOrcaInterAgentMessageResult>;
   sendAutoBridgeOverride?: (params: {
     leadSessionId: string;
     message: string;
@@ -536,7 +544,13 @@ function createDesktopPr4Harness(opts: DesktopPr4HarnessOptions = {}) {
       }),
     dispatchHostNotice: async (params) => {
       if (opts.onDispatchHostNotice) {
-        await opts.onDispatchHostNotice({ clientId: params.clientId, targetSessionId: params.targetSessionId });
+        const override = await opts.onDispatchHostNotice({
+          clientId: params.clientId,
+          targetSessionId: params.targetSessionId,
+          rawContent: params.rawContent,
+          agentText: params.agentText,
+        });
+        if (override) return override;
       }
       return dispatcher.dispatchOrEnqueueOrcaInterAgentMessage({
         targetSessionId: params.targetSessionId,
@@ -4194,5 +4208,628 @@ describe('Orca peer collab AutoBridge, restart recovery, and 4-worker integratio
     await hMan.completeTurn('sd5r4-man-m', 'NORMAL_C_RECOVERED');
     expect(hMan.autoBridgeCalls).toHaveLength(2);
     expect(hMan.autoBridgeCalls[1]!.message).toContain('NORMAL_C_RECOVERED');
+  });
+
+  it('SB-4.06/4.09/4.10 Desktop: parallel independent review notices, queue-vs-active-vs-held receipts, concurrent worker C, and single-side unknown/rejected/archived recovery', async () => {
+    const createDeferred = () => {
+      let resolve!: () => void;
+      const promise = new Promise<void>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    };
+
+    const dbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-sb-d1-'));
+    const dbPath = path.join(dbDir, 'sb1.sqlite');
+    disposers.push(async () => fs.rmSync(dbDir, { recursive: true, force: true }));
+
+    let leadGate = createDeferred();
+    let gateLead = true;
+    let reporterGate = createDeferred();
+    let gateReporter = false;
+    let failLeadMode: 'none' | 'unknown' | 'rejected' = 'none';
+    let failReporterMode: 'none' | 'rejected' = 'none';
+    const noticeStarts: Array<{ target: string; clientId: string }> = [];
+
+    const h1 = createDesktopPr4Harness({
+      dbPath,
+      onDispatchHostNotice: async (p) => {
+        noticeStarts.push({ target: p.targetSessionId, clientId: p.clientId });
+        if (p.targetSessionId === 'lead-sb1' && gateLead) {
+          await leadGate.promise;
+        }
+        if (p.targetSessionId === 'sb1-rep' && gateReporter) {
+          await reporterGate.promise;
+        }
+        if (p.targetSessionId === 'lead-sb1' && failLeadMode !== 'none') {
+          return {
+            ok: false,
+            clientId: p.clientId,
+            dispatchOutcome: {
+              kind: 'host-send',
+              accepted: false,
+              code: failLeadMode === 'unknown' ? 'DELIVERY_UNKNOWN' : 'SEND_FAILED',
+              message: `lead-${failLeadMode}`,
+              source: 'test/sb1',
+              context: 'sb1-lead',
+            },
+          };
+        }
+        if (p.targetSessionId === 'sb1-rep' && failReporterMode !== 'none') {
+          return {
+            ok: false,
+            clientId: p.clientId,
+            dispatchOutcome: {
+              kind: 'host-send',
+              accepted: false,
+              code: 'SEND_FAILED',
+              message: 'reporter-rejected',
+              source: 'test/sb1',
+              context: 'sb1-rep',
+            },
+          };
+        }
+      },
+    });
+    disposers.push(() => h1.dispose(true));
+
+    seedTeam(h1.rawDb, 'team-sb1', 'lead-sb1', [
+      { workerId: 'wsb1-rep', sessionId: 'sb1-rep', label: 'Reporter' },
+      { workerId: 'wsb1-lin', sessionId: 'sb1-lin', label: 'Linux' },
+      { workerId: 'wsb1-c', sessionId: 'sb1-c', label: 'WorkerC' },
+      { workerId: 'wsb1-d', sessionId: 'sb1-d', label: 'WorkerD' },
+    ]);
+    await h1.hub.setTeamLinks({
+      teamId: 'team-sb1',
+      actor: 'lead',
+      changes: [
+        { memberASessionId: 'sb1-rep', memberBSessionId: 'sb1-lin', action: 'connect' },
+        { memberASessionId: 'sb1-c', memberBSessionId: 'sb1-d', action: 'connect' },
+      ],
+    });
+
+    const m1 = await h1.hub.sendPeerMessage({
+      senderSessionId: 'sb1-lin',
+      recipientSessionId: 'sb1-rep',
+      requestId: 'sb1-m1',
+      messageKind: 'notice',
+      expectsReply: false,
+      body: 'Linux 49/50',
+    });
+    if (!m1.ok) throw new Error('expected m1');
+    while (h1.busySessions.has('sb1-rep')) await h1.completeTurn('sb1-rep', 'Noted m1');
+    const r1 = await h1.hub.recordLeadReportAdoption({
+      teamId: 'team-sb1',
+      reporterSessionId: 'sb1-rep',
+      leadSessionId: 'lead-sb1',
+      reportId: 'R-SB1-1',
+      adoptedMessageIds: [m1.message.id],
+      summary: 'Report 1',
+    });
+    if (!r1.ok) throw new Error('expected r1');
+
+    h1.busySessions.add('sb1-d');
+    const heldPeerItem = await h1.hub.sendPeerMessage({
+      senderSessionId: 'sb1-c',
+      recipientSessionId: 'sb1-d',
+      requestId: 'sb1-cd-held',
+      messageKind: 'notice',
+      expectsReply: false,
+      body: 'CD_HELD_FIRST',
+    });
+    if (!heldPeerItem.ok) throw new Error('expected heldPeerItem');
+    h1.coordinator.hold('sb1-d', heldPeerItem.message.id);
+
+    const c1Promise = h1.hub.sendPeerMessage({
+      senderSessionId: 'sb1-lin',
+      recipientSessionId: 'sb1-rep',
+      requestId: 'sb1-c1',
+      messageKind: 'correction',
+      expectsReply: false,
+      correctsMessageId: m1.message.id,
+      body: 'Linux revised 47/50',
+    });
+    await settleUntil(
+      () => h1.coordinator.hasQueuedItemWhere('sb1-rep', (item) => item.clientId.includes(':reporter')),
+      'reporter review notice queued before Lead unblocked',
+    );
+    await h1.completeTurn('sb1-rep', 'Noted c1 while Lead still blocked');
+    await settleUntil(
+      () => (h1.deliveredTurns.get('sb1-rep') ?? []).some((t) => t.clientId.includes(':reporter')),
+      'reporter received review notice before Lead unblocked',
+    );
+    expect((h1.deliveredTurns.get('lead-sb1') ?? []).some((t) => t.clientId.includes(':lead'))).toBe(false);
+
+    const cdConcurrent = await h1.hub.sendPeerMessage({
+      senderSessionId: 'sb1-c',
+      recipientSessionId: 'sb1-d',
+      requestId: 'sb1-cd-second',
+      messageKind: 'notice',
+      expectsReply: false,
+      body: 'CD_SECOND_CONCURRENT',
+    });
+    expect(cdConcurrent.ok).toBe(true);
+    const dQueueDuringDelay = h1.coordinator.getQueueControlSnapshot('sb1-d').pendingQueue;
+    expect(dQueueDuringDelay.map((q) => q.clientId)).toEqual([heldPeerItem.message.id, cdConcurrent.ok ? cdConcurrent.message.id : '']);
+    expect(dQueueDuringDelay[0]?.held).toBe(true);
+
+    leadGate.resolve();
+    const c1 = await c1Promise;
+    if (!c1.ok) throw new Error('expected c1');
+    while (h1.busySessions.has('sb1-rep')) await h1.completeTurn('sb1-rep', 'Ack c1');
+    h1.finishLeadTurn('lead-sb1');
+
+    const revAfterC1 = await h1.hub.listPendingReportReviews({ teamId: 'team-sb1', reportId: 'R-SB1-1' });
+    expect(revAfterC1.reviews[0]?.receiptsByCorrectionId?.[c1.message.id]?.lead.state).toBe('accepted');
+    expect(revAfterC1.reviews[0]?.receiptsByCorrectionId?.[c1.message.id]?.reporter.state).toBe('accepted');
+
+    gateLead = false;
+    gateReporter = true;
+    reporterGate = createDeferred();
+    const c2Promise = h1.hub.sendPeerMessage({
+      senderSessionId: 'sb1-lin',
+      recipientSessionId: 'sb1-rep',
+      requestId: 'sb1-c2',
+      messageKind: 'correction',
+      expectsReply: false,
+      correctsMessageId: m1.message.id,
+      body: 'Linux revised 46/50',
+    });
+    await settleUntil(
+      () => (h1.deliveredTurns.get('lead-sb1') ?? []).some((t) => t.clientId.includes(':lead') && t.text.includes('46/50')),
+      'Lead received review notice before Reporter unblocked',
+    );
+    expect((h1.deliveredTurns.get('sb1-rep') ?? []).some((t) => t.text.includes('46/50') && t.clientId.includes(':reporter'))).toBe(false);
+    reporterGate.resolve();
+    const c2 = await c2Promise;
+    if (!c2.ok) throw new Error('expected c2');
+    while (h1.busySessions.has('sb1-rep')) await h1.completeTurn('sb1-rep', 'Ack c2');
+    h1.finishLeadTurn('lead-sb1');
+
+    gateReporter = false;
+    h1.busySessions.add('lead-sb1');
+    const leadHeldId = 'lead-user-held-1';
+    await h1.coordinator.enqueueDurably(
+      'lead-sb1',
+      {
+        clientId: leadHeldId,
+        text: 'User paused item',
+        persistedContent: 'User paused item',
+        model: 'claude-sonnet-4-6',
+        effort: 'medium',
+        permissionMode: 'default',
+        workingDir: '/tmp/orca-pr4',
+        chatMessage: { clientId: leadHeldId, role: 'user', content: 'User paused item', createdAt: new Date().toISOString() },
+        createOpts: { agentKind: 'claude-code', workingDir: '/tmp/orca-pr4', model: 'claude-sonnet-4-6', permissionMode: 'default' },
+      },
+      () => true,
+    );
+    h1.coordinator.hold('lead-sb1', leadHeldId);
+
+    const c3 = await h1.hub.sendPeerMessage({
+      senderSessionId: 'sb1-lin',
+      recipientSessionId: 'sb1-rep',
+      requestId: 'sb1-c3',
+      messageKind: 'correction',
+      expectsReply: false,
+      correctsMessageId: m1.message.id,
+      body: 'Linux revised 45/50 while Lead busy with held item',
+    });
+    if (!c3.ok) throw new Error('expected c3');
+    while (h1.busySessions.has('sb1-rep')) await h1.completeTurn('sb1-rep', 'Ack c3');
+
+    const queuedView = await h1.hub.listPendingReportReviews({ teamId: 'team-sb1', reportId: 'R-SB1-1' });
+    const c3LeadQueued = queuedView.reviews[0]?.receiptsByCorrectionId?.[c3.message.id]?.lead;
+    expect(c3LeadQueued?.state).toBe('queued');
+    expect(c3LeadQueued?.queuePosition).toBe(2);
+    expect(h1.coordinator.getQueueControlSnapshot('lead-sb1').pendingQueue[0]?.held).toBe(true);
+
+    h1.coordinator.remove('lead-sb1', leadHeldId);
+    h1.finishLeadTurn('lead-sb1');
+    await settleUntil(
+      () => h1.coordinator.getActiveInputClientIds('lead-sb1').some((id) => id.includes(`:${c3.message.id}:lead`)),
+      'Lead review notice became active turn',
+    );
+    const activeView = await h1.hub.listPendingReportReviews({ teamId: 'team-sb1', reportId: 'R-SB1-1' });
+    expect(activeView.reviews[0]?.receiptsByCorrectionId?.[c3.message.id]?.lead.state).toBe('active');
+    h1.finishLeadTurn('lead-sb1');
+    const acceptedView = await h1.hub.listPendingReportReviews({ teamId: 'team-sb1', reportId: 'R-SB1-1' });
+    expect(acceptedView.reviews[0]?.receiptsByCorrectionId?.[c3.message.id]?.lead.state).toBe('accepted');
+
+    failLeadMode = 'unknown';
+    const c4 = await h1.hub.sendPeerMessage({
+      senderSessionId: 'sb1-lin',
+      recipientSessionId: 'sb1-rep',
+      requestId: 'sb1-c4-unk',
+      messageKind: 'correction',
+      expectsReply: false,
+      correctsMessageId: m1.message.id,
+      body: 'Linux revised 44/50 Lead unknown',
+    });
+    if (!c4.ok) throw new Error('expected c4');
+    while (h1.busySessions.has('sb1-rep')) await h1.completeTurn('sb1-rep', 'Ack c4');
+    const leadAttemptsC4Before = noticeStarts.filter((e) => e.clientId.includes(`:${c4.message.id}:lead`)).length;
+    expect(leadAttemptsC4Before).toBe(1);
+    const flushUnknown = await h1.hub.flushPendingReviewNotices({ teamId: 'team-sb1' });
+    const c4FlushReceipt = flushUnknown.receipts.find((r) => r.correctionId === c4.message.id);
+    expect(c4FlushReceipt?.lead.state).toBe('unknown');
+    expect(c4FlushReceipt?.reporter.state).toBe('accepted');
+    expect(flushUnknown.notifiedReviewKeys).not.toContain(`${r1.message.id}:${c4.message.id}`);
+    expect(noticeStarts.filter((e) => e.clientId.includes(`:${c4.message.id}:lead`)).length).toBe(1);
+
+    failLeadMode = 'none';
+    failReporterMode = 'rejected';
+    const c5 = await h1.hub.sendPeerMessage({
+      senderSessionId: 'sb1-lin',
+      recipientSessionId: 'sb1-rep',
+      requestId: 'sb1-c5-rep-rej',
+      messageKind: 'correction',
+      expectsReply: false,
+      correctsMessageId: m1.message.id,
+      body: 'Linux revised 43/50 Reporter rejected',
+    });
+    if (!c5.ok) throw new Error('expected c5');
+    h1.finishLeadTurn('lead-sb1');
+    const flushRepRej = await h1.hub.flushPendingReviewNotices({ teamId: 'team-sb1' });
+    const c5RejReceipt = flushRepRej.receipts.find((r) => r.correctionId === c5.message.id);
+    expect(c5RejReceipt?.lead.state).toBe('accepted');
+    expect(c5RejReceipt?.reporter.state).toBe('rejected');
+    expect(flushRepRej.notifiedReviewKeys).not.toContain(`${r1.message.id}:${c5.message.id}`);
+
+    const leadC5CountBeforeRetry = (h1.deliveredTurns.get('lead-sb1') ?? []).filter((t) => t.clientId.includes(`:${c5.message.id}:lead`)).length;
+    failReporterMode = 'none';
+    const flushRepRecovered = await h1.hub.flushPendingReviewNotices({ teamId: 'team-sb1' });
+    expect(flushRepRecovered.notifiedReviewKeys).toContain(`${r1.message.id}:${c5.message.id}`);
+    expect((h1.deliveredTurns.get('lead-sb1') ?? []).filter((t) => t.clientId.includes(`:${c5.message.id}:lead`)).length).toBe(leadC5CountBeforeRetry);
+    while (h1.busySessions.has('sb1-rep')) await h1.completeTurn('sb1-rep', 'Ack c5');
+
+    failLeadMode = 'rejected';
+    failReporterMode = 'rejected';
+    const c6 = await h1.hub.sendPeerMessage({
+      senderSessionId: 'sb1-lin',
+      recipientSessionId: 'sb1-rep',
+      requestId: 'sb1-c6-archived',
+      messageKind: 'correction',
+      expectsReply: false,
+      correctsMessageId: m1.message.id,
+      body: 'Linux revised 42/50 before reporter archived',
+    });
+    if (!c6.ok) throw new Error('expected c6');
+    h1.rawDb.prepare(`UPDATE orca_workers SET status = 'archived' WHERE session_id = 'sb1-rep'`).run();
+    failReporterMode = 'none';
+    const flushArchivedBlocked = await h1.hub.flushPendingReviewNotices({ teamId: 'team-sb1' });
+    const c6ArchivedReceipt = flushArchivedBlocked.receipts.find((r) => r.correctionId === c6.message.id);
+    expect(c6ArchivedReceipt?.lead.state).toBe('rejected');
+    expect(c6ArchivedReceipt?.reporter.state).toBe('skipped_inactive');
+    expect(flushArchivedBlocked.notifiedReviewKeys).not.toContain(`${r1.message.id}:${c6.message.id}`);
+
+    failLeadMode = 'none';
+    const flushArchivedRecovered = await h1.hub.flushPendingReviewNotices({ teamId: 'team-sb1' });
+    expect(flushArchivedRecovered.notifiedReviewKeys).toContain(`${r1.message.id}:${c6.message.id}`);
+    h1.finishLeadTurn('lead-sb1');
+    await h1.dispose(true);
+
+    const restartNotices: Array<{ target: string; clientId: string }> = [];
+    const h2 = createDesktopPr4Harness({
+      dbPath,
+      onDispatchHostNotice: async (p) => {
+        restartNotices.push({ target: p.targetSessionId, clientId: p.clientId });
+      },
+    });
+    disposers.push(() => h2.dispose(true));
+    const rec = await h2.hub.recoverPeerCollabOnStartup({ teamId: 'team-sb1' });
+    expect(restartNotices.some((e) => e.clientId.includes(`:${c4.message.id}:lead`))).toBe(false);
+    expect(restartNotices.some((e) => e.clientId.includes(`:${c4.message.id}:reporter`))).toBe(false);
+    expect(rec.reviewNoticeReceipts.find((r) => r.correctionId === c4.message.id)?.lead.state).toBe('unknown');
+
+    const c4LeadClientId = `orca-peer-review:${r1.message.id}:${c4.message.id}:lead`;
+    h2.rawDb
+      .prepare(`INSERT INTO messages (id, session_id, client_id, role, content, created_at) VALUES (?, ?, ?, 'user', ?, ?)`)
+      .run('msg_late_lead_c4', 'lead-sb1', c4LeadClientId, 'late-accepted', Date.now());
+    const afterLateView = await h2.hub.listPendingReportReviews({ teamId: 'team-sb1', reportId: 'R-SB1-1' });
+    expect(afterLateView.reviews[0]?.receiptsByCorrectionId?.[c4.message.id]?.lead.state).toBe('accepted');
+    const afterLateFlush = await h2.hub.flushPendingReviewNotices({ teamId: 'team-sb1' });
+    expect(afterLateFlush.notifiedReviewKeys).toContain(`${r1.message.id}:${c4.message.id}`);
+    expect(restartNotices.some((e) => e.clientId === c4LeadClientId)).toBe(false);
+  });
+
+  it('SB-3.05/4.06/4.07/4.11/5.01 Desktop: negative controls, uncertain-to-confirmed correction, correction-before-adoption, bounded summary, authorized detail, and invalidated body protection', async () => {
+    let throwSteerUncertain = false;
+    const h = createDesktopPr4Harness({
+      onSteerToAgent: async (sid, text) => {
+        if (throwSteerUncertain && sid === 'sb2-rep' && text.includes('UNCERTAIN_CORR_411')) {
+          throw new Error('simulated steer transport drop');
+        }
+      },
+    });
+    disposers.push(() => h.dispose());
+
+    seedTeam(h.rawDb, 'team-sb2', 'lead-sb2', [
+      { workerId: 'wsb2-rep', sessionId: 'sb2-rep', label: 'Reporter' },
+      { workerId: 'wsb2-lin', sessionId: 'sb2-lin', label: 'Linux' },
+      { workerId: 'wsb2-out', sessionId: 'sb2-out', label: 'Outsider' },
+    ]);
+    await h.hub.setTeamLinks({
+      teamId: 'team-sb2',
+      actor: 'lead',
+      changes: [
+        { memberASessionId: 'sb2-rep', memberBSessionId: 'sb2-lin', action: 'connect' },
+      ],
+    });
+
+    const mAdopted1 = await h.hub.sendPeerMessage({
+      senderSessionId: 'sb2-lin',
+      recipientSessionId: 'sb2-rep',
+      requestId: 'sb2-m1',
+      messageKind: 'notice',
+      expectsReply: false,
+      body: 'Adopted evidence M1',
+    });
+    const mAdopted2 = await h.hub.sendPeerMessage({
+      senderSessionId: 'sb2-lin',
+      recipientSessionId: 'sb2-rep',
+      requestId: 'sb2-m2',
+      messageKind: 'notice',
+      expectsReply: false,
+      body: 'Adopted evidence M2',
+    });
+    const mUnadopted = await h.hub.sendPeerMessage({
+      senderSessionId: 'sb2-lin',
+      recipientSessionId: 'sb2-rep',
+      requestId: 'sb2-unadopted',
+      messageKind: 'notice',
+      expectsReply: false,
+      body: 'Unadopted evidence',
+    });
+    if (!mAdopted1.ok || !mAdopted2.ok || !mUnadopted.ok) throw new Error('expected base messages');
+    while (h.busySessions.has('sb2-rep')) await h.completeTurn('sb2-rep', 'Noted base');
+
+    const cEarly = await h.hub.sendPeerMessage({
+      senderSessionId: 'sb2-lin',
+      recipientSessionId: 'sb2-rep',
+      requestId: 'sb2-c-early',
+      messageKind: 'correction',
+      expectsReply: false,
+      correctsMessageId: mAdopted2.message.id,
+      body: 'Correction arrived before adoption',
+    });
+    if (!cEarly.ok) throw new Error('expected cEarly');
+    while (h.busySessions.has('sb2-rep')) await h.completeTurn('sb2-rep', 'Noted early');
+    while (h.busySessions.has('lead-sb2')) h.finishLeadTurn('lead-sb2');
+    expect((h.deliveredTurns.get('lead-sb2') ?? []).filter((t) => t.clientId.startsWith('orca-peer-review:'))).toHaveLength(0);
+
+    const r1 = await h.hub.recordLeadReportAdoption({
+      teamId: 'team-sb2',
+      reporterSessionId: 'sb2-rep',
+      leadSessionId: 'lead-sb2',
+      reportId: 'R-SB2-1',
+      adoptedMessageIds: [mAdopted1.message.id, mAdopted2.message.id],
+      summary: 'Adopts M1 and M2',
+    });
+    if (!r1.ok) throw new Error('expected r1');
+    expect((h.deliveredTurns.get('lead-sb2') ?? []).some((t) => t.clientId === `orca-peer-review:${r1.message.id}:${cEarly.message.id}:lead`)).toBe(true);
+    h.finishLeadTurn('lead-sb2');
+    while (h.busySessions.has('sb2-rep')) await h.completeTurn('sb2-rep', 'Ack early review');
+    while (h.busySessions.has('lead-sb2')) h.finishLeadTurn('lead-sb2');
+
+    const leadReviewCountBeforeNeg = (h.deliveredTurns.get('lead-sb2') ?? []).filter((t) =>
+      t.clientId.startsWith('orca-peer-review:'),
+    ).length;
+    await h.hub.sendPeerMessage({
+      senderSessionId: 'sb2-lin',
+      recipientSessionId: 'sb2-rep',
+      requestId: 'sb2-plain-followup',
+      messageKind: 'notice',
+      expectsReply: false,
+      body: 'Plain follow-up without correction reference',
+    });
+    await h.hub.sendPeerMessage({
+      senderSessionId: 'sb2-lin',
+      recipientSessionId: 'sb2-rep',
+      requestId: 'sb2-corr-unadopted',
+      messageKind: 'correction',
+      expectsReply: false,
+      correctsMessageId: mUnadopted.message.id,
+      body: 'Correction of unadopted message',
+    });
+    while (h.busySessions.has('sb2-rep')) await h.completeTurn('sb2-rep', 'Noted neg');
+    while (h.busySessions.has('lead-sb2')) h.finishLeadTurn('lead-sb2');
+    expect(
+      (h.deliveredTurns.get('lead-sb2') ?? []).filter((t) => t.clientId.startsWith('orca-peer-review:')),
+    ).toHaveLength(leadReviewCountBeforeNeg);
+
+    h.busySessions.add('sb2-rep');
+    throwSteerUncertain = true;
+    const cUnc = await h.hub.sendPeerMessage({
+      senderSessionId: 'sb2-lin',
+      recipientSessionId: 'sb2-rep',
+      requestId: 'sb2-corr-unc',
+      messageKind: 'correction',
+      expectsReply: false,
+      correctsMessageId: mAdopted1.message.id,
+      delivery: 'steer',
+      body: 'UNCERTAIN_CORR_411',
+    });
+    throwSteerUncertain = false;
+    expect(cUnc.ok).toBe(false);
+    if (cUnc.ok || !cUnc.record) throw new Error('expected uncertain correction');
+    expect(cUnc.errorCode).toBe('DELIVERY_UNKNOWN');
+    expect(
+      (h.deliveredTurns.get('lead-sb2') ?? []).filter((t) => t.clientId.startsWith('orca-peer-review:')),
+    ).toHaveLength(leadReviewCountBeforeNeg);
+
+    const cUncId = cUnc.record.id;
+    const uncQueuedItem = h.coordinator
+      .getQueueControlSnapshot('sb2-rep')
+      .pendingQueue.find((item) => item.clientId === cUncId);
+    expect(uncQueuedItem).toBeTruthy();
+    await h.hub.confirmPeerMessageDelivered({
+      sessionId: 'sb2-rep',
+      item: uncQueuedItem!,
+      mode: 'reconcile',
+    });
+    expect((h.deliveredTurns.get('lead-sb2') ?? []).some((t) => t.clientId === `orca-peer-review:${r1.message.id}:${cUncId}:lead`)).toBe(true);
+    h.finishLeadTurn('lead-sb2');
+    const leadCountAfterUncConfirm = (h.deliveredTurns.get('lead-sb2') ?? []).length;
+    await h.hub.flushPendingReviewNotices({ teamId: 'team-sb2' });
+    expect((h.deliveredTurns.get('lead-sb2') ?? []).length).toBe(leadCountAfterUncConfirm);
+    while (h.busySessions.has('sb2-rep')) await h.completeTurn('sb2-rep', 'Drain');
+
+    const r2Same = await h.hub.recordLeadReportAdoption({
+      teamId: 'team-sb2',
+      reporterSessionId: 'sb2-rep',
+      leadSessionId: 'lead-sb2',
+      reportId: 'R-SB2-2',
+      adoptedMessageIds: [mAdopted1.message.id],
+      summary: 'Second report also adopting M1',
+    });
+    if (!r2Same.ok) throw new Error('expected r2Same');
+    h.finishLeadTurn('lead-sb2');
+    while (h.busySessions.has('sb2-rep')) await h.completeTurn('sb2-rep', 'Ack r2Same');
+
+    const tailMarker = 'TAIL_SECRET_DESKTOP_LONG_CORR_8899';
+    const longCorr = await h.hub.sendPeerMessage({
+      senderSessionId: 'sb2-lin',
+      recipientSessionId: 'sb2-rep',
+      requestId: 'sb2-long-corr',
+      messageKind: 'correction',
+      expectsReply: false,
+      correctsMessageId: mAdopted1.message.id,
+      body: `Short headline 47/50. ${'L'.repeat(2100)} ${tailMarker}`,
+    });
+    if (!longCorr.ok) throw new Error('expected longCorr');
+    h.finishLeadTurn('lead-sb2');
+    while (h.busySessions.has('sb2-rep')) await h.completeTurn('sb2-rep', 'Ack longCorr');
+
+    const dupLongCorr = await h.hub.sendPeerMessage({
+      senderSessionId: 'sb2-lin',
+      recipientSessionId: 'sb2-rep',
+      requestId: 'sb2-long-corr',
+      messageKind: 'correction',
+      expectsReply: false,
+      correctsMessageId: mAdopted1.message.id,
+      body: `Short headline 47/50. ${'L'.repeat(2100)} ${tailMarker}`,
+    });
+    expect(dupLongCorr.ok && dupLongCorr.deduplicated).toBe(true);
+
+    const leadLongNotices = (h.deliveredTurns.get('lead-sb2') ?? []).filter((t) =>
+      t.clientId.includes(`:${longCorr.message.id}:lead`),
+    );
+    expect(leadLongNotices).toHaveLength(2);
+    for (const notice of leadLongNotices) {
+      expect(notice.text).toContain(`correction_id: ${longCorr.message.id}`);
+      expect(notice.text).toContain(`corrects_message_id: ${mAdopted1.message.id}`);
+      expect(notice.text).not.toContain(tailMarker);
+    }
+
+    const r1PartialRev = await h.hub.recordLeadReportAdoption({
+      teamId: 'team-sb2',
+      reporterSessionId: 'sb2-rep',
+      leadSessionId: 'lead-sb2',
+      reportId: 'R-SB2-1-REV',
+      adoptedMessageIds: [longCorr.message.id, mAdopted2.message.id],
+      correctsMessageId: r1.message.id,
+      summary: 'Covers M1 correction only; M2 still stale',
+    });
+    expect(r1PartialRev.ok).toBe(true);
+    const reviewsAfterPartial = await h.hub.listPendingReportReviews({ teamId: 'team-sb2' });
+    expect(reviewsAfterPartial.reviews.find((r) => r.report.requestId === 'R-SB2-1')?.pendingCorrections.map((c) => c.id)).toEqual([cEarly.message.id]);
+    expect(reviewsAfterPartial.reviews.find((r) => r.report.requestId === 'R-SB2-2')?.pendingCorrections.length).toBe(2);
+
+    const summaryList = await h.hub.listTeamMessages({
+      teamId: 'team-sb2',
+      callerSessionId: 'lead-sb2',
+      summaryMaxChars: 160,
+    });
+    expect(summaryList.ok).toBe(true);
+    if (summaryList.ok) {
+      const item = summaryList.messages.find((m) => m.id === longCorr.message.id);
+      expect(item?.body.includes(tailMarker)).toBe(false);
+    }
+    const leadDetail = await h.hub.getTeamMessageDetail({
+      teamId: 'team-sb2',
+      messageId: longCorr.message.id,
+      callerSessionId: 'lead-sb2',
+    });
+    expect(leadDetail.ok && leadDetail.message.body.includes(tailMarker)).toBe(true);
+    const workerDetail = await h.hub.getTeamMessageDetail({
+      teamId: 'team-sb2',
+      messageId: longCorr.message.id,
+      callerSessionId: 'sb2-rep',
+    });
+    expect(workerDetail.ok && workerDetail.message.body.includes(tailMarker)).toBe(true);
+    const outsiderDetail = await h.hub.getTeamMessageDetail({
+      teamId: 'team-sb2',
+      messageId: longCorr.message.id,
+      callerSessionId: 'sb2-out',
+    });
+    expect(outsiderDetail.ok).toBe(false);
+    if (!outsiderDetail.ok) expect(outsiderDetail.errorCode).toBe('NOT_AUTHORIZED');
+
+    h.busySessions.add('sb2-rep');
+    const mCancel = await h.hub.sendPeerMessage({
+      senderSessionId: 'sb2-lin',
+      recipientSessionId: 'sb2-rep',
+      requestId: 'sb2-cancel',
+      body: 'SECRET_CANCEL_TEXT_DESKTOP',
+    });
+    if (!mCancel.ok) throw new Error('expected mCancel');
+    const cancelRes = await h.hub.cancelPeerQueuedMessage({
+      callerSessionId: 'sb2-lin',
+      targetSessionId: 'sb2-rep',
+      messageId: mCancel.message.id,
+    });
+    expect(cancelRes.ok).toBe(true);
+    const mMerge1 = await h.hub.sendPeerMessage({
+      senderSessionId: 'sb2-lin',
+      recipientSessionId: 'sb2-rep',
+      requestId: 'sb2-merge-1',
+      body: 'DRAFT_SURVIVOR',
+    });
+    const mMerge2 = await h.hub.sendPeerMessage({
+      senderSessionId: 'sb2-lin',
+      recipientSessionId: 'sb2-rep',
+      requestId: 'sb2-merge-2',
+      body: 'SECRET_ABSORBED_TEXT_DESKTOP',
+    });
+    if (!mMerge1.ok || !mMerge2.ok) throw new Error('expected merge drafts');
+    const mergeRes = await h.hub.mergePeerQueuedMessages({
+      callerSessionId: 'sb2-lin',
+      targetSessionId: 'sb2-rep',
+      messageIds: [mMerge1.message.id, mMerge2.message.id],
+      mergedBody: 'VALID_MERGED_BODY_DESKTOP',
+    });
+    expect(mergeRes.ok).toBe(true);
+    const mVoid = await h.hub.sendPeerMessage({
+      senderSessionId: 'sb2-lin',
+      recipientSessionId: 'sb2-rep',
+      requestId: 'sb2-void',
+      body: 'SECRET_VOIDED_TEXT_DESKTOP',
+    });
+    if (!mVoid.ok) throw new Error('expected mVoid');
+    await h.hub.setTeamLinks({
+      teamId: 'team-sb2',
+      actor: 'lead',
+      changes: [{ memberASessionId: 'sb2-rep', memberBSessionId: 'sb2-lin', action: 'disconnect' }],
+    });
+
+    for (const [id, secret] of [
+      [mCancel.message.id, 'SECRET_CANCEL_TEXT_DESKTOP'],
+      [mMerge2.message.id, 'SECRET_ABSORBED_TEXT_DESKTOP'],
+      [mVoid.message.id, 'SECRET_VOIDED_TEXT_DESKTOP'],
+    ] as const) {
+      const detail = await h.hub.getTeamMessageDetail({
+        teamId: 'team-sb2',
+        messageId: id,
+        callerSessionId: 'lead-sb2',
+      });
+      expect(detail.ok).toBe(false);
+      if (!detail.ok) {
+        expect(detail.errorCode).toBe('MESSAGE_BODY_UNAVAILABLE');
+        expect(detail.record?.body).toBe('');
+      }
+      const listed = await h.hub.listTeamMessages({ teamId: 'team-sb2', callerSessionId: 'lead-sb2' });
+      expect(listed.ok && listed.messages.some((m) => m.body.includes(secret))).toBe(false);
+    }
   });
 });
